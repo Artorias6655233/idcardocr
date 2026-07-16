@@ -29,6 +29,10 @@ ROS2（本例 humble）的 rclpy 只有针对系统 python3.10 编译好的二�
 识别一帧大约需要 2~3 秒（模板匹配 + tesseract OCR），所以本脚本不会逐帧转发：
 同一时间只有一个 HTTP 请求在飞行，识别中收到的新帧直接丢弃（--interval 还可以
 再加一个最小转发间隔）。
+
+除了打印到 stdout，识别结果（JSON 字符串）还会发布到 --result-topic 指定的
+std_msgs/msg/String topic（默认 /idcard/recognition_result），供
+node/save_idcard_result.py 之类的下游节点订阅并落盘。
 """
 import argparse
 import json
@@ -49,6 +53,7 @@ from rclpy.qos import (
     qos_profile_sensor_data,
 )
 from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String
 
 
 def build_qos(reliable, depth):
@@ -78,7 +83,7 @@ def build_multipart_body(field_name, filename, content, content_type="image/jpeg
 
 
 class CameraIdcardRecognizer(Node):
-    def __init__(self, topic, qos, url, interval, timeout, once):
+    def __init__(self, topic, qos, url, interval, timeout, once, result_topic):
         super().__init__("camera_idcard_recognizer")
         self.url = url
         self.interval = interval
@@ -89,9 +94,11 @@ class CameraIdcardRecognizer(Node):
 
         self.get_logger().info("订阅摄像头 topic: %s" % topic)
         self.get_logger().info("识别服务地址: %s" % url)
+        self.get_logger().info("识别结果发布 topic: %s" % result_topic)
         self.subscription = self.create_subscription(
             CompressedImage, topic, self._on_image, qos
         )
+        self.result_pub = self.create_publisher(String, result_topic, 10)
 
     def _on_image(self, msg):
         now = time.time()
@@ -123,8 +130,10 @@ class CameraIdcardRecognizer(Node):
                 self.get_logger().info(u"识别成功，耗时 %.2fs" % elapsed)
             else:
                 self.get_logger().warn(u"识别失败（未找到身份证或识别出错），耗时 %.2fs" % elapsed)
+            compact_json = json.dumps(result, ensure_ascii=False)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             sys.stdout.flush()
+            self.result_pub.publish(String(data=compact_json))
 
             if self.once and result.get("error") == 0:
                 rclpy.shutdown()
@@ -153,6 +162,11 @@ def main():
         help="两次识别尝试之间的最小间隔秒数，默认 2.0（识别本身也需要 2~3s）",
     )
     parser.add_argument("--timeout", type=float, default=10.0, help="HTTP 请求超时秒数，默认 10")
+    parser.add_argument(
+        "--result-topic",
+        default="/idcard/recognition_result",
+        help="发布识别结果（JSON 字符串）的 std_msgs/msg/String topic，默认 /idcard/recognition_result",
+    )
     parser.add_argument("--once", action="store_true", help="识别成功一次后就退出")
     parser.add_argument(
         "--reliable", action="store_true", help="使用 RELIABLE QoS 订阅，默认使用 BEST_EFFORT"
@@ -164,7 +178,7 @@ def main():
 
     rclpy.init()
     node = CameraIdcardRecognizer(
-        args.topic, qos, args.url, args.interval, args.timeout, args.once
+        args.topic, qos, args.url, args.interval, args.timeout, args.once, args.result_topic
     )
     try:
         rclpy.spin(node)
